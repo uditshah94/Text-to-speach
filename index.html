@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2f6fde">
+<title>Natural Reader</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f4; --surface: #ffffff; --text: #1d1d1b; --muted: #6b6b66;
+  --accent: #2f6fde; --border: #d9d9d4; --hl: #fff3b0;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161617; --surface: #222224; --text: #ececea; --muted: #9a9a95;
+          --accent: #6c9bff; --border: #3a3a3d; --hl: #5a4d12; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body { padding: env(safe-area-inset-top,0px) env(safe-area-inset-right,0px)
+  env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px); }
+main { max-width: 760px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 1.3rem; margin: 8px 0 14px; }
+.card { background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.row:first-child { margin-top: 0; }
+button { font: inherit; padding: 10px 16px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .45; }
+select { font: inherit; padding: 8px; border-radius: 8px; max-width: 100%;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+label { color: var(--muted); font-size: .9rem; }
+input[type=range] { width: 100%; }
+#status { color: var(--muted); font-size: .9rem; margin-top: 10px; min-height: 1.2em; }
+#text { white-space: pre-wrap; line-height: 1.6; font-size: 1.05rem;
+  max-height: 45vh; overflow-y: auto; }
+#text .cur { background: var(--hl); border-radius: 4px; }
+.muted { color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Natural Reader</h1>
+
+  <div class="card">
+    <input type="file" id="file" accept=".pdf,.epub,application/pdf,application/epub+zip">
+    <div id="docInfo" class="muted" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button id="play" class="primary" disabled>Play</button>
+      <button id="pause" disabled>Pause</button>
+      <button id="resume" disabled>Resume</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <input type="range" id="pos" min="0" max="0" value="0" disabled aria-label="Position" style="margin-top:12px">
+    <div id="status">Choose a PDF or EPUB to begin.</div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label for="voice">Narrator voice</label>
+      <select id="voice"></select>
+    </div>
+    <div class="row">
+      <label for="dvoice">Dialogue voice</label>
+      <select id="dvoice"></select>
+    </div>
+    <div class="row">
+      <label for="speed">Base speed <span id="speedVal">1.00</span>x</label>
+      <input type="range" id="speed" min="0.7" max="1.5" step="0.05" value="1">
+    </div>
+    <div class="row">
+      <label for="tone">Tone strength <span id="toneVal">1.0</span></label>
+      <input type="range" id="tone" min="0" max="2" step="0.1" value="1">
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="gpu"> Use GPU (faster if supported, larger download of about 300 MB)</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="text" class="muted">The text will appear here.</div>
+  </div>
+  <p class="muted">First play downloads the voice model once. After that it works from the phone's cache.</p>
+</main>
+
+<script type="module">
+import { KokoroTTS } from "https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+const $ = (id) => document.getElementById(id);
+const fileEl = $("file"), playB = $("play"), pauseB = $("pause"), resumeB = $("resume"),
+  stopB = $("stop"), posEl = $("pos"), statusEl = $("status"), textEl = $("text"),
+  docInfo = $("docInfo"), voiceEl = $("voice"), dvoiceEl = $("dvoice"),
+  speedEl = $("speed"), toneEl = $("tone"), gpuEl = $("gpu");
+
+const VOICES = [
+  ["af_heart", "Heart (US female)"], ["af_bella", "Bella (US female)"],
+  ["af_nicole", "Nicole (US female, soft)"], ["af_sarah", "Sarah (US female)"],
+  ["af_sky", "Sky (US female)"], ["am_adam", "Adam (US male)"],
+  ["am_michael", "Michael (US male)"], ["bf_emma", "Emma (UK female)"],
+  ["bf_isabella", "Isabella (UK female)"], ["bm_george", "George (UK male)"],
+  ["bm_lewis", "Lewis (UK male)"]
+];
+VOICES.forEach(([id, name]) => {
+  voiceEl.add(new Option(name, id));
+  dvoiceEl.add(new Option(name, id));
+});
+dvoiceEl.insertBefore(new Option("Same as narrator", ""), dvoiceEl.firstChild);
+dvoiceEl.value = "";
+voiceEl.value = "af_heart";
+
+speedEl.oninput = () => $("speedVal").textContent = Number(speedEl.value).toFixed(2);
+toneEl.oninput = () => $("toneVal").textContent = Number(toneEl.value).toFixed(1);
+if (!navigator.gpu) { gpuEl.disabled = true; }
+
+// ---------------- Text extraction ----------------
+async function readPdf(buf) {
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  let out = "";
+  for (let p = 1; p <= pdf.numPages; p++) {
+    statusEl.textContent = `Reading PDF page ${p} of ${pdf.numPages}...`;
+    const page = await pdf.getPage(p);
+    const c = await page.getTextContent();
+    out += c.items.map(i => i.str + (i.hasEOL ? " " : "")).join("") + "\n";
+  }
+  return out.replace(/-\s+(?=[a-z])/g, "").replace(/[ \t]+/g, " ");
+}
+
+async function readEpub(buf) {
+  const zip = await JSZip.loadAsync(buf);
+  const cx = await zip.file("META-INF/container.xml").async("string");
+  const opfPath = new DOMParser().parseFromString(cx, "application/xml")
+    .querySelector("rootfile").getAttribute("full-path");
+  const base = opfPath.includes("/") ? opfPath.slice(0, opfPath.lastIndexOf("/") + 1) : "";
+  const opf = new DOMParser().parseFromString(await zip.file(opfPath).async("string"), "application/xml");
+  const manifest = {};
+  opf.querySelectorAll("manifest > item").forEach(i => manifest[i.getAttribute("id")] = i.getAttribute("href"));
+  const spine = [...opf.querySelectorAll("spine > itemref")].map(r => r.getAttribute("idref"));
+  let out = "";
+  for (let i = 0; i < spine.length; i++) {
+    const href = manifest[spine[i]];
+    const f = href && zip.file(decodeURIComponent(base + href));
+    if (!f) continue;
+    statusEl.textContent = `Reading EPUB section ${i + 1} of ${spine.length}...`;
+    const doc = new DOMParser().parseFromString(await f.async("string"), "text/html");
+    doc.querySelectorAll("script,style").forEach(n => n.remove());
+    const blocks = [...doc.querySelectorAll("p,h1,h2,h3,h4,h5,h6,li")];
+    if (blocks.length) {
+      out += blocks.map(b => {
+        let t = b.textContent.replace(/\s+/g, " ").trim();
+        if (t && /[A-Za-z0-9]$/.test(t)) t += ".";
+        return t;
+      }).filter(Boolean).join("\n") + "\n";
+    } else if (doc.body) {
+      out += doc.body.textContent.replace(/\s+/g, " ") + "\n";
+    }
+  }
+  return out;
+}
+
+// ---------------- Chunking and tone ----------------
+const SLOW = /\b(die[ds]?|dying|death|dead|tears?|cry|cried|crying|grief|alone|dark|darkness|silence|silent|lost|sorrow|funeral|whisper(?:ed|s)?|empty|goodbye|sigh(?:ed)?)\b/i;
+const FAST = /\b(run|ran|running|rush(?:ed)?|hurry|hurried|quick(?:ly)?|suddenly|scream(?:ed)?|shout(?:ed)?|attack(?:ed)?|explod\w*|chase[d]?|danger\w*|fire|crash(?:ed)?)\b/i;
+
+function buildChunks(text) {
+  const chunks = [];
+  let inQuote = false;
+  const paras = text.split(/\n+/).map(s => s.trim()).filter(Boolean);
+  paras.forEach(p => {
+    const sentences = p.match(/[^.!?\u2026]+(?:[.!?\u2026]+["\u201d\u2019')\]]*|$)\s*/g) || [p];
+    const parts = [];
+    sentences.forEach(s => {
+      s = s.trim();
+      if (!s) return;
+      if (s.length > 260) {
+        let buf = "";
+        s.split(/(?<=[,;:])\s+/).forEach(piece => {
+          if ((buf + " " + piece).length > 240 && buf) { parts.push(buf.trim()); buf = piece; }
+          else buf += " " + piece;
+        });
+        if (buf.trim()) parts.push(buf.trim());
+      } else parts.push(s);
+    });
+    parts.forEach((s, idx) => {
+      const startedInQuote = inQuote;
+      for (const ch of s) {
+        if (ch === "\u201c") inQuote = true;
+        else if (ch === "\u201d") inQuote = false;
+        else if (ch === '"') inQuote = !inQuote;
+      }
+      const dialogue = startedInQuote || /["\u201c\u201d]/.test(s);
+      chunks.push({ text: s, dialogue, paraEnd: idx === parts.length - 1 });
+    });
+    inQuote = false; // reset at paragraph end to avoid drift
+  });
+  return chunks;
+}
+
+function toneFor(c) {
+  const t = c.text;
+  let d = 0;
+  if (/\u2026|\.{3}|\u2014|\u2013/.test(t)) d -= 0.08;
+  if (/!/.test(t)) d += 0.08;
+  if (FAST.test(t)) d += 0.06;
+  if (SLOW.test(t)) d -= 0.10;
+  if (/\b[A-Z]{3,}\b/.test(t)) d += 0.04;
+  if (c.dialogue && /!/.test(t)) d += 0.03;
+  return d;
+}
+
+function speedFor(c) {
+  const s = Number(speedEl.value) + toneFor(c) * Number(toneEl.value);
+  return Math.min(1.6, Math.max(0.6, s));
+}
+
+function pauseFor(c) {
+  let p = 0.22;
+  if (/[?]["\u201d]?$/.test(c.text)) p = 0.3;
+  if (/(\u2026|\.{3}|:)["\u201d]?$/.test(c.text)) p = 0.5;
+  if (c.paraEnd) p = 0.75;
+  return p * 1000;
+}
+
+// ---------------- Model and audio ----------------
+let tts = null, ctx = null, loading = null;
+async function ensureModel() {
+  if (tts) return;
+  if (!loading) {
+    const gpu = gpuEl.checked && navigator.gpu;
+    statusEl.textContent = "Loading voice model...";
+    loading = KokoroTTS.from_pretrained("onnx-community/Kokoro-82M-v1.0-ONNX", {
+      dtype: gpu ? "fp32" : "q8",
+      device: gpu ? "webgpu" : "wasm",
+      progress_callback: (p) => {
+        if (p && p.status === "progress" && typeof p.progress === "number")
+          statusEl.textContent = `Downloading voice model: ${Math.round(p.progress)}%`;
+      }
+    }).then(m => { tts = m; });
+  }
+  await loading;
+}
+
+let chunks = [], index = 0, session = 0, playing = false, paused = false;
+let curSource = null, genChain = Promise.resolve();
+const cache = new Map();
+
+function synth(i) {
+  if (i >= chunks.length) return null;
+  if (!cache.has(i)) {
+    const mySession = session;
+    const c = chunks[i];
+    const voice = (c.dialogue && dvoiceEl.value) ? dvoiceEl.value : voiceEl.value;
+    const speed = speedFor(c);
+    const job = genChain.then(async () => {
+      if (mySession !== session) return null;
+      const out = await tts.generate(c.text, { voice, speed });
+      const buf = ctx.createBuffer(1, out.audio.length, out.sampling_rate);
+      buf.copyToChannel(out.audio, 0);
+      return buf;
+    });
+    genChain = job.catch(() => {});
+    cache.set(i, job);
+  }
+  return cache.get(i);
+}
+
+function playBuffer(buf, my) {
+  return new Promise(res => {
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    curSource = src;
+    src.onended = () => res();
+    src.start();
+  });
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function stopSource() {
+  if (curSource) { curSource.onended = null; try { curSource.stop(); } catch (e) {} curSource = null; }
+}
+
+async function run(start) {
+  const my = ++session;
+  stopSource();
+  cache.clear();
+  genChain = Promise.resolve();
+  index = start;
+  playing = true; paused = false;
+  buttons();
+  try {
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === "suspended") await ctx.resume();
+    await ensureModel();
+    if (my !== session) return;
+    while (index < chunks.length && my === session) {
+      mark();
+      synth(index + 1); synth(index + 2); // generate ahead while this one plays
+      statusEl.textContent = `Playing ${index + 1} of ${chunks.length}`;
+      const buf = await synth(index);
+      if (my !== session) return;
+      if (buf) await playBuffer(buf, my);
+      if (my !== session) return;
+      await sleep(pauseFor(chunks[index]));
+      if (my !== session) return;
+      index++;
+      savePos();
+    }
+    if (my === session) { playing = false; index = 0; mark(); statusEl.textContent = "Finished."; buttons(); }
+  } catch (err) {
+    playing = false;
+    statusEl.textContent = "Error: " + (err && err.message ? err.message : err);
+    buttons();
+  }
+}
+
+function mark() {
+  textEl.querySelectorAll(".cur").forEach(n => n.classList.remove("cur"));
+  const el = textEl.querySelector(`[data-i="${index}"]`);
+  if (el) { el.classList.add("cur"); el.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+  posEl.value = index;
+}
+
+function buttons() {
+  const has = chunks.length > 0;
+  playB.disabled = !has || playing;
+  pauseB.disabled = !playing || paused;
+  resumeB.disabled = !playing || !paused;
+  stopB.disabled = !playing;
+  posEl.disabled = !has;
+}
+
+playB.onclick = () => run(index >= chunks.length ? 0 : index);
+pauseB.onclick = async () => { await ctx.suspend(); paused = true; statusEl.textContent = "Paused"; buttons(); };
+resumeB.onclick = async () => { await ctx.resume(); paused = false; buttons(); };
+stopB.onclick = () => { session++; stopSource(); playing = false; paused = false; statusEl.textContent = "Stopped"; buttons(); };
+posEl.oninput = () => {
+  const t = Number(posEl.value);
+  if (playing) run(t); else { index = t; mark(); }
+};
+
+// ---------------- Saved position ----------------
+let fileKey = "";
+function savePos() { try { localStorage.setItem("pos:" + fileKey, String(index)); } catch (e) {} }
+function loadPos() { try { return Number(localStorage.getItem("pos:" + fileKey)) || 0; } catch (e) { return 0; } }
+
+// ---------------- File loading ----------------
+fileEl.onchange = async () => {
+  const f = fileEl.files[0];
+  if (!f) return;
+  session++; stopSource(); playing = false; paused = false; index = 0;
+  chunks = []; buttons();
+  docInfo.textContent = f.name;
+  statusEl.textContent = "Loading file...";
+  try {
+    const buf = await f.arrayBuffer();
+    const isPdf = /\.pdf$/i.test(f.name) || f.type === "application/pdf";
+    const text = isPdf ? await readPdf(buf) : await readEpub(buf);
+    chunks = buildChunks(text);
+    if (!chunks.length) { statusEl.textContent = "No readable text found. Scanned PDFs need OCR first."; return; }
+    fileKey = f.name + ":" + f.size;
+    index = Math.min(loadPos(), chunks.length - 1);
+    posEl.max = chunks.length - 1;
+    textEl.className = ""; textEl.innerHTML = "";
+    chunks.forEach((c, i) => {
+      const s = document.createElement("span");
+      s.dataset.i = i;
+      s.textContent = c.text + (c.paraEnd ? "\n\n" : " ");
+      s.onclick = () => { if (playing) run(i); else { index = i; mark(); } };
+      textEl.appendChild(s);
+    });
+    mark();
+    docInfo.textContent = `${f.name}: ${chunks.length} parts` + (index ? " (resuming where you stopped)" : "");
+    statusEl.textContent = "Ready. Press Play.";
+  } catch (err) {
+    statusEl.textContent = "Could not read this file: " + err.message;
+  }
+  buttons();
+};
+</script>
+</body>
+</html>
